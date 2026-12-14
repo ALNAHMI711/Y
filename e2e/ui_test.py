@@ -42,7 +42,7 @@ try:
             return b'\x89PNG\r\n\x1a\n'+ch(b'IHDR',struct.pack('>IIBBBBB',w,h,8,2,0,0,0))+ch(b'IDAT',zlib.compress(raw))+ch(b'IEND',b'')
         open('t.png','wb').write(png(300,200))
         pg.set_input_files('input[type=file]', 't.png'); pg.wait_for_selector('#banner:has-text("الصورة")')
-        pg.click('button:has-text("إضافة")'); pg.wait_for_selector('#banner:has-text("تم")')
+        pg.click('button:has-text("إضافة")'); pg.wait_for_selector('#banner:text-is("تم")')
         # store shows it with image
         pg.click('nav button:has-text("المتجر")'); pg.wait_for_selector('.grid .card img')
         print('store product with processed image: ok')

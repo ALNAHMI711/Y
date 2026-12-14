@@ -36,11 +36,18 @@ async function syncCatalog() {
     if (d.zones.length || since === 0) cache.set('tw_zones', since === 0 ? d.zones : d.zones);
   } catch { /* offline: use cached data */ }
 }
+async function ensureMe() { if (!st.token) return null; if (!st.me) { try { st.me = await api('GET', '/api/me'); } catch { return null; } } return st.me; }
+// Offline queues belong to the account that created them: entries are {uid, ...} and are only sent while THAT
+// account is signed in. Before this, B's session tried to submit A's order, the server rejected it (the address is A's)
+// and the order was silently dropped from the queue = lost. Old un-owned entries are dropped.
+const isNetErr = (e) => !navigator.onLine || e instanceof TypeError || e.message === 'يلزم تسجيل الدخول';
 async function flushQueue() {
-  const q = cache.get('tw_queue', []), rest = [];
-  for (const o of q) { try { await api('POST', '/api/orders', o); } catch (e) { if (!navigator.onLine || e instanceof TypeError || e.message === 'يلزم تسجيل الدخول') rest.push(o); } }
+  const me = await ensureMe(); if (!me) return;
+  const all = cache.get('tw_queue', []), rest = all.filter((e) => e && e.uid != null && e.uid !== me.id), mineList = all.filter((e) => e && e.uid === me.id);
+  let failed = 0;
+  for (const e of mineList) { try { await api('POST', '/api/orders', e.body); } catch (err) { if (isNetErr(err)) rest.push(e); else { failed++; toast(`تعذر إرسال طلب محفوظ: ${err.message}`); } } }
   cache.set('tw_queue', rest);
-  if (q.length && !rest.length) toast('تمت مزامنة الطلبات المحفوظة');
+  if (mineList.length && !failed && !rest.some((e) => e.uid === me.id)) toast('تمت مزامنة الطلبات المحفوظة');
 }
 addEventListener('online', () => { flushQueue(); syncCatalog().then(render); });
 const featureOn = (k) => cache.get('tw_features', []).find((f) => f.key === k)?.enabled !== 0;
@@ -54,7 +61,7 @@ function renderNav() {
   if (['admin', 'staff'].includes(st.me.role)) tabs.push(['admin', 'الإدارة']);
   if (st.me.role === 'driver') tabs.push(['driver', 'المندوب']);
   for (const [k, l] of tabs) nav.append(h('button', { class: st.tab === k ? '' : 'ghost', onclick: () => { st.tab = k; render(); } }, l));
-  nav.append(h('button', { class: 'ghost', onclick: () => { localStorage.removeItem('tw_token'); st.token = null; st.me = null; render(); } }, 'خروج'));
+  nav.append(h('button', { class: 'ghost', onclick: () => { for (const k of ['tw_token', 'tw_cart', 'tw_route']) localStorage.removeItem(k); st.token = null; st.me = null; st.cart = []; st.vault = null; st.tab = 'store'; render(); } }, 'خروج'));
 }
 async function render() {
   const app = $('#app'); app.replaceChildren();
@@ -75,7 +82,7 @@ function loginView() {
   go.onclick = guard(async () => {
     if (!sent) { const r = await api('POST', '/api/auth/request-otp', { phone: phone.value }); sent = true; code.style.display = ''; go.textContent = 'تأكيد'; if (r.dev_code) toast(`رمز التجربة: ${r.dev_code}`); return; }
     const r = await api('POST', '/api/auth/verify', { phone: phone.value, code: code.value, name: name.value });
-    st.token = r.token; localStorage.tw_token = r.token; st.me = null; await syncCatalog(); render();
+    st.token = r.token; localStorage.tw_token = r.token; st.me = null; await syncCatalog(); render(); flushQueue(); flushDeliveries();
   });
   return h('div', { class: 'card' }, h('h2', {}, 'تسجيل الدخول'), phone, name, code, go);
 }
@@ -110,7 +117,7 @@ async function cartView() {
     const body = { client_id: crypto.randomUUID(), address_id: Number(sel.value), wallet_amount: Number(wallet.value || 0), items: st.cart.map(({ product_id, qty }) => ({ product_id, qty })) };
     try { await api('POST', '/api/orders', body); } catch (e) {
       if (navigator.onLine) throw e;
-      cache.set('tw_queue', [...cache.get('tw_queue', []), body]); toast('لا يوجد اتصال — سيُرسل الطلب تلقائياً عند عودة الإنترنت');
+      cache.set('tw_queue', [...cache.get('tw_queue', []), { uid: st.me.id, body }]); toast('لا يوجد اتصال — سيُرسل الطلب تلقائياً عند عودة الإنترنت');
     }
     st.cart = []; localStorage.tw_cart = '[]'; st.tab = 'orders'; render();
   }) }, 'تأكيد الطلب');
@@ -131,7 +138,7 @@ async function walletView() {
     h('div', { class: 'card' }, h('h3', {}, 'السجل'), h('table', {}, w.history.map((x) => h('tr', {}, h('td', {}, x.type), h('td', {}, money(x.amount)), h('td', { class: 'mute' }, x.at.slice(0, 10)))))));
 }
 async function ordersView() {
-  const q = cache.get('tw_queue', []);
+  const q = cache.get('tw_queue', []).filter((e) => e.uid === st.me.id);
   const o = await api('GET', '/api/orders');
   return h('div', {}, q.length ? h('div', { class: 'card' }, `${q.length} طلب بانتظار الإرسال (دون اتصال)`) : null,
     o.map((x) => h('div', { class: 'card' }, h('b', {}, `طلب #${x.id}`), ` — ${x.status}`, h('div', { class: 'price' }, money(x.total)), x.cod_due ? h('div', { class: 'mute' }, `عند الاستلام: ${money(x.cod_due)}`) : null,
@@ -152,22 +159,23 @@ function routeSketch(stops) {
   return svg;
 }
 async function flushDeliveries() {
-  const q = cache.get('tw_deliveries', []), rest = [];
-  for (const id of q) { try { await api('POST', `/api/driver/orders/${id}/deliver`); } catch (e) { if (!navigator.onLine || e instanceof TypeError || e.message === 'يلزم تسجيل الدخول') rest.push(id); } }
+  const me = await ensureMe(); if (!me) return;
+  const all = cache.get('tw_deliveries', []), rest = all.filter((e) => e && e.uid != null && e.uid !== me.id), mineList = all.filter((e) => e && e.uid === me.id);
+  for (const e of mineList) { try { await api('POST', `/api/driver/orders/${e.id}/deliver`); } catch (err) { if (isNetErr(err)) rest.push(e); } }
   cache.set('tw_deliveries', rest);
-  if (q.length && !rest.length) toast('تمت مزامنة التسليمات');
+  if (mineList.length && !rest.some((e) => e.uid === me.id)) toast('تمت مزامنة التسليمات');
 }
 addEventListener('online', () => { flushDeliveries().then(() => st.tab === 'driver' && render()); });
 async function driverView() {
   let stops;
-  try { ({ stops } = await api('GET', '/api/driver/route')); cache.set('tw_route', stops); }
-  catch (e) { if (navigator.onLine && !(e instanceof TypeError)) throw e; stops = cache.get('tw_route', []); toast('دون اتصال: عرض المسار المحفوظ'); }
-  const done = new Set(cache.get('tw_deliveries', [])); stops = stops.filter((x) => !done.has(x.order_id));
-  const pending = cache.get('tw_deliveries', []).length;
+  try { ({ stops } = await api('GET', '/api/driver/route')); cache.set('tw_route', { uid: st.me.id, stops }); }
+  catch (e) { if (navigator.onLine && !(e instanceof TypeError)) throw e; const rc = cache.get('tw_route', null); stops = rc && rc.uid === st.me.id ? rc.stops : []; toast('دون اتصال: عرض المسار المحفوظ'); }
+  const queued = cache.get('tw_deliveries', []).filter((e) => e.uid === st.me.id), done = new Set(queued.map((e) => e.id)); stops = stops.filter((x) => !done.has(x.order_id));
+  const pending = queued.length;
   const share = h('button', { onclick: () => navigator.geolocation?.getCurrentPosition((p) => api('POST', '/api/driver/location', { lat: p.coords.latitude, lng: p.coords.longitude }).then(() => toast('تم تحديث موقعك')).catch(() => toast('تعذر الإرسال دون اتصال'))) }, 'مشاركة موقعي');
   const deliver = (s) => guard(async () => {
     try { await api('POST', `/api/driver/orders/${s.order_id}/deliver`); }
-    catch (e) { if (navigator.onLine && !(e instanceof TypeError)) throw e; cache.set('tw_deliveries', [...cache.get('tw_deliveries', []), s.order_id]); cache.set('tw_route', cache.get('tw_route', []).filter((x) => x.order_id !== s.order_id)); toast('حُفظ التسليم وسيُرسل عند عودة الاتصال'); }
+    catch (e) { if (navigator.onLine && !(e instanceof TypeError)) throw e; cache.set('tw_deliveries', [...cache.get('tw_deliveries', []), { uid: st.me.id, id: s.order_id }]); const rc = cache.get('tw_route', null); if (rc && rc.uid === st.me.id) cache.set('tw_route', { uid: rc.uid, stops: rc.stops.filter((x) => x.order_id !== s.order_id) }); toast('حُفظ التسليم وسيُرسل عند عودة الاتصال'); }
     render();
   });
   return h('div', {}, pending ? h('div', { class: 'card' }, `${pending} تسليم بانتظار المزامنة`) : null, h('div', { class: 'row' }, share), h('div', { class: 'card' }, h('div', { class: 'mute' }, 'مخطط تقريبي للمحطات بالترتيب (ليس خريطة طرق)'), routeSketch(stops)),
